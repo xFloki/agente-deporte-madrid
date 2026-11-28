@@ -52,26 +52,32 @@ enseña antes de Aprobar / Rechazar.
 | 504 | El turno supera `ASK_TIMEOUT_SECONDS` |
 | 404 / 400 | En `/approve`: no hay sesión para ese hilo / no hay plan pendiente |
 
-## Estado del punto de partida
+## Seguridad de la API
 
-La API ya arranca con todas las rutas, pero **todavía devuelve respuestas de ejemplo**, y el historial vive
-en PostgreSQL (ver «Historial en PostgreSQL», más abajo). Cada bloque completa su parte:
+- **`api_key` en la query** (`?api_key=…`). En Swagger, cada ruta protegida tiene el campo `api_key` en «Try it out».
+- **Variables** (`.env` en local, panel de Render en la nube): `API_KEY`, `RATE_LIMIT_PER_MINUTE` (30),
+  `ASK_TIMEOUT_SECONDS` (300) y `CORS_ORIGINS` (`http://localhost:8501`, el front local).
+- **Rate limit** en memoria, por clave y en una ventana de 60 s. Solo cuentan las peticiones con la clave correcta.
+  Se reinicia con el proceso y vale para una sola réplica, que es nuestro caso.
+- **Timeout:** si el agente tarda más de `ASK_TIMEOUT_SECONDS`, la API responde 504 y no guarda el turno.
+- **Log:** una línea por petición protegida, por ejemplo `POST /ask thread_id=demo duration_ms=8421 status=200`.
+  Se escribe la ruta sin la query, así que ni la `api_key` ni `GOOGLE_API_KEY` ni `DATABASE_URL` llegan al log.
 
-| Bloque | Qué | Ramas sugeridas |
-|---|---|---|
-| A · API y seguridad | `/ask` y `/approve` llaman a `procesar_turno` / `aprobar_plan`; 401/503, 429, 504, CORS y log por petición | `feature/api-ask`, `feature/seguridad` |
-| B · Datos y contenedor | `src/models.py` + `src/db.py` con PostgreSQL (SQLModel), `Dockerfile`, `.dockerignore` y prueba de memoria del RAG | `feature/postgres-historial`, `feature/dockerfile` |
-| C · Front y despliegue | `front/streamlit_app.py` como cliente HTTP y despliegue en Render | `feature/front-http`, `feature/render` |
-
-Puntos de contacto entre bloques (solo estos): `schemas.py`, las firmas de `src/db.py` y las variables de
-`.env.example`.
+### Probar 401, 429 y 504 en local
 
 ```bash
-uvicorn app:app --reload                # http://127.0.0.1:8000/docs
-python -m pytest tests/test_api_contrato.py -v
-```
+uvicorn app:app --reload        # http://127.0.0.1:8000/docs
 
-El Streamlit del PB2 sigue en `app_streamlit_pb2.py` como referencia para el front HTTP (bloque C).
+# 401: sin clave o con una clave incorrecta
+curl -i "http://127.0.0.1:8000/threads/demo/messages"
+
+# 429: con RATE_LIMIT_PER_MINUTE=3 en .env, la cuarta petición en un minuto
+for i in 1 2 3 4; do curl -s -o /dev/null -w "%{http_code}
+" "http://127.0.0.1:8000/threads/demo/messages?api_key=$API_KEY"; done
+
+# 504: con ASK_TIMEOUT_SECONDS=1 en .env y el agente real (un turno tarda varios segundos)
+curl -i -X POST "http://127.0.0.1:8000/ask?api_key=$API_KEY" -H "Content-Type: application/json"   -d '{"pregunta": "¿Cuánto cuesta la piscina de verano?", "thread_id": "demo"}'
+```
 
 ## Historial en PostgreSQL
 
