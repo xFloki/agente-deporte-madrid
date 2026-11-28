@@ -3,6 +3,7 @@
 Sin red, sin Gemini y sin Postgres: el agente es falso (siempre propone un plan) y el historial va a SQLite en memoria.
 """
 
+import logging
 import time
 from collections import defaultdict, deque
 
@@ -199,3 +200,26 @@ def test_timeout_504(client, monkeypatch):
     r = client.post("/ask", json={"pregunta": "¿Cuánto cuesta?", "thread_id": "t12"})
     assert r.status_code == 504
     assert client.get("/threads/t12/messages").json() == []  # un turno que no termina no se guarda
+
+
+def test_cors_solo_origenes_permitidos(client):
+    preflight = {"Access-Control-Request-Method": "POST"}
+    permitido = config.CORS_ORIGINS[0]  # por defecto, el front local (http://localhost:8501)
+    r = client.options("/ask", headers={"Origin": permitido, **preflight})
+    assert r.headers.get("access-control-allow-origin") == permitido
+    r = client.options("/ask", headers={"Origin": "https://otra-web.com", **preflight})
+    assert "access-control-allow-origin" not in r.headers
+
+
+def test_log_por_peticion_sin_secretos(client, caplog):
+    with caplog.at_level(logging.INFO, logger="app"):
+        client.post("/ask", json={"pregunta": "¿Cuánto cuesta?", "thread_id": "t13"})
+        client.get("/threads/t13/messages", params={"api_key": "otra"})
+        client.get("/health")
+    lineas = [r.getMessage() for r in caplog.records if r.name == "app"]
+    assert len(lineas) == 2  # /health es público: no se registra
+    assert lineas[0].startswith("POST /ask thread_id=t13 duration_ms=")
+    assert lineas[0].endswith("status=200")
+    assert lineas[1].startswith("GET /threads/t13/messages thread_id=- ")  # 401: no llega a la ruta
+    assert lineas[1].endswith("status=401")
+    assert not any(CLAVE in linea or "otra" in linea for linea in lineas)

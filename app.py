@@ -7,11 +7,13 @@
 """
 
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 
 import config
@@ -20,7 +22,10 @@ from security import require_api_key
 from src import db
 from src.agent import aprobar_plan, procesar_turno
 
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger(__name__)
+
+RUTAS_PROTEGIDAS = ("/ask", "/approve", "/threads/")
 
 # Pregunta de cada hilo con un plan pendiente: el turno se guarda cuando se decide en /approve.
 _pendientes: dict[str, str] = {}
@@ -79,6 +84,34 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# El front (Streamlit) llama desde otro origen: solo se aceptan los de CORS_ORIGINS.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=config.CORS_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def log_peticion(request: Request, call_next):
+    """Una línea de log por petición protegida: método, ruta, thread_id, duración y status.
+
+    Se escribe la ruta sin la query, así la api_key nunca llega al log.
+    """
+    if not request.url.path.startswith(RUTAS_PROTEGIDAS):
+        return await call_next(request)
+    inicio = time.perf_counter()
+    status = 500
+    try:
+        respuesta = await call_next(request)
+        status = respuesta.status_code
+        return respuesta
+    finally:
+        logger.info("%s %s thread_id=%s duration_ms=%d status=%s", request.method, request.url.path,
+                    getattr(request.state, "thread_id", "-"), (time.perf_counter() - inicio) * 1000, status)
+
 
 @app.get("/", include_in_schema=False)
 def raiz() -> RedirectResponse:
@@ -92,8 +125,9 @@ def health() -> HealthOut:
 
 
 @app.post("/ask", response_model=AskOut, tags=["agente"], dependencies=[Depends(require_api_key)])
-def ask(body: AskIn) -> AskOut:
+def ask(body: AskIn, request: Request) -> AskOut:
     """Un turno del agente. Con auto_aprobar=true, si queda un plan pendiente la API lo aprueba sola."""
+    request.state.thread_id = body.thread_id  # para el log de la petición
     _hilos.add(body.thread_id)
     resultado = _con_timeout(_turno, body.pregunta, body.thread_id, body.auto_aprobar)
 
@@ -107,8 +141,9 @@ def ask(body: AskIn) -> AskOut:
 
 
 @app.post("/approve", response_model=AskOut, tags=["agente"], dependencies=[Depends(require_api_key)])
-def approve(body: ApproveIn) -> AskOut:
+def approve(body: ApproveIn, request: Request) -> AskOut:
     """Aprueba o rechaza el plan pendiente de un hilo; el turno queda cerrado y se guarda."""
+    request.state.thread_id = body.thread_id
     if body.thread_id not in _hilos:
         raise HTTPException(status_code=404, detail="No hay sesión para ese thread_id. Haz antes un POST /ask.")
     if body.thread_id not in _pendientes:
@@ -123,6 +158,7 @@ def approve(body: ApproveIn) -> AskOut:
 
 @app.get("/threads/{thread_id}/messages", response_model=list[MessageOut], tags=["historial"],
          dependencies=[Depends(require_api_key)])
-def messages(thread_id: str) -> list[MessageOut]:
+def messages(thread_id: str, request: Request) -> list[MessageOut]:
     """Historial del hilo, en orden temporal."""
+    request.state.thread_id = thread_id
     return [MessageOut(**m) for m in db.list_messages(thread_id)]
