@@ -3,6 +3,7 @@
 Sin red, sin Gemini y sin Postgres: el agente es falso (siempre propone un plan) y el historial va a SQLite en memoria.
 """
 
+import time
 from collections import defaultdict, deque
 
 import pytest
@@ -186,3 +187,15 @@ def test_dos_hilos_no_se_mezclan(client):
 ])
 def test_normalizar_database_url(entrada, salida):
     assert normalizar_database_url(entrada) == salida
+
+
+def test_timeout_504(client, monkeypatch):
+    def _agente_lento(mensaje: str, thread_id: str) -> dict:
+        time.sleep(0.5)
+        return _resultado_falso(thread_id)
+
+    monkeypatch.setattr(api, "procesar_turno", _agente_lento)
+    monkeypatch.setattr(config, "ASK_TIMEOUT_SECONDS", 0.05)
+    r = client.post("/ask", json={"pregunta": "¿Cuánto cuesta?", "thread_id": "t12"})
+    assert r.status_code == 504
+    assert client.get("/threads/t12/messages").json() == []  # un turno que no termina no se guarda

@@ -6,21 +6,51 @@
   uvicorn app:app --reload        # http://127.0.0.1:8000/docs
 """
 
+import logging
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import RedirectResponse
 
+import config
 from schemas import AskIn, AskOut, ApproveIn, HealthOut, MessageOut
 from security import require_api_key
 from src import db
 from src.agent import aprobar_plan, procesar_turno
+
+logger = logging.getLogger(__name__)
 
 # Pregunta de cada hilo con un plan pendiente: el turno se guarda cuando se decide en /approve.
 _pendientes: dict[str, str] = {}
 # Hilos que han pasado por /ask desde que arrancó el proceso. Tras un reinicio se vacía, igual que el MemorySaver
 # del grafo: por eso /approve responde 404 (la API ya no tiene esa conversación) en vez de 400.
 _hilos: set[str] = set()
+
+
+def _con_timeout(fn, *args):
+    """Ejecuta fn(*args) con un máximo de ASK_TIMEOUT_SECONDS; si se pasa, 504.
+
+    Sin `with`: así el 504 sale al llegar al límite, sin esperar a que el turno termine (el hilo sigue en segundo plano).
+    """
+    pool = ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(fn, *args)
+    try:
+        return future.result(timeout=config.ASK_TIMEOUT_SECONDS)
+    except FuturesTimeoutError:
+        logger.error("timeout 504: el agente no ha respondido en %s s", config.ASK_TIMEOUT_SECONDS)
+        raise HTTPException(status_code=504, detail="El agente ha tardado demasiado en responder.") from None
+    finally:
+        pool.shutdown(wait=False)
+
+
+def _turno(pregunta: str, thread_id: str, auto_aprobar: bool) -> dict:
+    """Un turno del agente; con auto_aprobar, si queda un plan pendiente lo aprueba en el mismo turno."""
+    resultado = procesar_turno(pregunta, thread_id)
+    if auto_aprobar and resultado["pendiente_hitl"]:
+        resultado = aprobar_plan(thread_id, True)
+    return resultado
 
 
 def _a_ask_out(resultado: dict) -> AskOut:
@@ -65,9 +95,7 @@ def health() -> HealthOut:
 def ask(body: AskIn) -> AskOut:
     """Un turno del agente. Con auto_aprobar=true, si queda un plan pendiente la API lo aprueba sola."""
     _hilos.add(body.thread_id)
-    resultado = procesar_turno(body.pregunta, body.thread_id)
-    if body.auto_aprobar and resultado["pendiente_hitl"]:
-        resultado = aprobar_plan(body.thread_id, True)
+    resultado = _con_timeout(_turno, body.pregunta, body.thread_id, body.auto_aprobar)
 
     if resultado["error"]:  # el agente no ha completado el turno (plan pendiente, límite de turnos…): no se guarda
         return _a_ask_out(resultado)
@@ -86,7 +114,7 @@ def approve(body: ApproveIn) -> AskOut:
     if body.thread_id not in _pendientes:
         raise HTTPException(status_code=400, detail="No hay plan pendiente de aprobación en este hilo.")
 
-    resultado = aprobar_plan(body.thread_id, body.aprobado)
+    resultado = _con_timeout(aprobar_plan, body.thread_id, body.aprobado)
     if resultado["error"]:  # no se ha podido aplicar: el plan sigue pendiente y no se guarda nada
         return _a_ask_out(resultado)
     db.save_turn(body.thread_id, _pendientes.pop(body.thread_id), resultado["respuesta"])
