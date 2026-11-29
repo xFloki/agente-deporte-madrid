@@ -71,7 +71,7 @@ Una línea por petición protegida, también en los 401, 429 y 504, que son los 
 
 **Límites que aceptamos:** el rate limit vive en memoria, así que se reinicia con el proceso y solo vale con una réplica
 (nuestro caso). En el 504 la API responde a tiempo, pero el hilo del agente sigue hasta terminar: Python no puede matar
-un hilo y ese turno sigue gastando tokens.
+un hilo y ese turno sigue gastando tokens. Si ese turno deja un plan pendiente, la API lo rechaza al terminar (fallo 3).
 
 **Cómo lo comprobamos:** tests sin LLM en `tests/test_api_contrato.py` (401, 503, 429, 504, CORS y que el log no
 contiene la clave) y a mano en local, con los comandos de la sección «Seguridad de la API» del README.
@@ -237,4 +237,14 @@ Lo que cambia son las variables, no el código:
    secreta) llamado desde GitHub Actions en cada push a `main`, después de que pasen los tests. Y, desde el primer
    día, tener el repo y el servicio de despliegue en la misma cuenta u organización.
 
-3. _Pendiente._
+3. **Tras un 504, la conversación se quedaba atascada** (Alex). El timeout corta la espera, pero no el agente: en Python
+   no se puede parar un hilo, así que el turno sigue en segundo plano después de responder 504. Si al terminar dejaba un
+   plan pendiente, la API no se enteraba, porque guarda los planes pendientes por su cuenta (`_pendientes`) y el grafo
+   en su `MemorySaver`. Resultado: un `/ask` nuevo daba «Hay un plan pendiente» y `/approve` daba 400 («no hay plan
+   pendiente»), y solo se salía con «Nueva conversación». Lo encontró Davide en la revisión de la PR #13; el código de
+   clase tiene el mismo problema.
+   **Qué hicimos:** cuando el turno que dio 504 termina, la API rechaza el plan que haya dejado y limpia `_pendientes`
+   (PR #14). El turno no se guarda en el historial: para el usuario, falló con el 504.
+   **Qué haríamos:** responder 409 si llega otro `/ask` al mismo hilo mientras el turno anterior sigue en marcha (hoy
+   se cruzarían), y con más tiempo pasar `/ask` a asíncrono: responder 202 al momento y que el front consulte el estado
+   hasta que el turno termine. Así no habría timeout HTTP que deje trabajo a medias, aunque cambia el contrato.
