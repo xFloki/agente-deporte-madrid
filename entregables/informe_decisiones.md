@@ -42,9 +42,39 @@ flowchart TD
 
 ## 2. Contrato: qué es público y qué lleva `api_key`
 
-<!-- Rutas públicas (/health, /docs) y protegidas (/ask, /approve, /threads/{id}/messages); 401, 422, 429, 503 y 504. -->
+| Ruta | `api_key` | Para qué |
+|---|---|---|
+| `GET /health` | No | Que Render, el front o cualquiera vea si el servicio está vivo y dónde vive el historial |
+| `GET /docs` | No | Swagger: el contrato se puede leer sin clave, pero no usar |
+| `POST /ask` | Sí | Un turno del agente (gasta tokens de Gemini) |
+| `POST /approve` | Sí | Aprobar o rechazar el plan pendiente |
+| `GET /threads/{thread_id}/messages` | Sí | El historial, que contiene las preguntas de los usuarios |
 
-_Pendiente._
+**Criterio:** es público lo que no cuesta dinero ni enseña datos; lleva clave todo lo que llama al LLM o lee el historial.
+
+**Orden de las comprobaciones** en una ruta protegida (`security.py` y `rate_limit.py`):
+1. **503** si el servidor no tiene `API_KEY`: mejor cerrado que abierto por un olvido en el panel.
+2. **401** si falta la clave o no coincide.
+3. **429** si esa clave pasa de `RATE_LIMIT_PER_MINUTE` (30) peticiones en 60 s. Una clave incorrecta da 401 y no gasta cupo.
+4. **422** si el body no cumple el schema (FastAPI + Pydantic).
+5. **504** si el agente tarda más de `ASK_TIMEOUT_SECONDS` (300 en Render). El turno no se guarda.
+6. En `/approve`: **404** si la API no conoce ese hilo (por ejemplo, tras un reinicio) y **400** si no tiene plan pendiente.
+
+**La clave va en la query** (`?api_key=…`), como pide el enunciado: en Swagger sale como un campo más y el front solo
+añade un parámetro. El problema es que la URL entera acaba en los logs de acceso. Por eso uvicorn arranca con
+`--no-access-log` y nuestro log escribe la ruta sin la query:
+
+    POST /ask thread_id=cb3d1306 duration_ms=8421 status=200
+    GET /threads/cb3d1306/messages thread_id=- duration_ms=1 status=401
+
+Una línea por petición protegida, también en los 401, 429 y 504, que son los casos que interesa ver.
+
+**Límites que aceptamos:** el rate limit vive en memoria, así que se reinicia con el proceso y solo vale con una réplica
+(nuestro caso). En el 504 la API responde a tiempo, pero el hilo del agente sigue hasta terminar: Python no puede matar
+un hilo y ese turno sigue gastando tokens. Si ese turno deja un plan pendiente, la API lo rechaza al terminar (fallo 3).
+
+**Cómo lo comprobamos:** tests sin LLM en `tests/test_api_contrato.py` (401, 503, 429, 504, CORS y que el log no
+contiene la clave) y a mano en local, con los comandos de la sección «Seguridad de la API» del README.
 
 ## 3. Datos: qué hay en Postgres y qué se pierde al reiniciar
 
@@ -207,4 +237,14 @@ Lo que cambia son las variables, no el código:
    secreta) llamado desde GitHub Actions en cada push a `main`, después de que pasen los tests. Y, desde el primer
    día, tener el repo y el servicio de despliegue en la misma cuenta u organización.
 
-3. _Pendiente._
+3. **Tras un 504, la conversación se quedaba atascada** (Alex). El timeout corta la espera, pero no el agente: en Python
+   no se puede parar un hilo, así que el turno sigue en segundo plano después de responder 504. Si al terminar dejaba un
+   plan pendiente, la API no se enteraba, porque guarda los planes pendientes por su cuenta (`_pendientes`) y el grafo
+   en su `MemorySaver`. Resultado: un `/ask` nuevo daba «Hay un plan pendiente» y `/approve` daba 400 («no hay plan
+   pendiente»), y solo se salía con «Nueva conversación». Lo encontró Davide en la revisión de la PR #13; el código de
+   clase tiene el mismo problema.
+   **Qué hicimos:** cuando el turno que dio 504 termina, la API rechaza el plan que haya dejado y limpia `_pendientes`
+   (PR #14). El turno no se guarda en el historial: para el usuario, falló con el 504.
+   **Qué haríamos:** responder 409 si llega otro `/ask` al mismo hilo mientras el turno anterior sigue en marcha (hoy
+   se cruzarían), y con más tiempo pasar `/ask` a asíncrono: responder 202 al momento y que el front consulte el estado
+   hasta que el turno termine. Así no habría timeout HTTP que deje trabajo a medias, aunque cambia el contrato.
