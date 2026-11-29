@@ -112,22 +112,29 @@ Sin límite de espera, con Postgres caído, la conexión se quedó colgada **3 m
 
 **URL enviada al profesorado:** https://agente-deporte-api.onrender.com
 
-Hecha el 23/11/2026 desde el front, con `API_BASE_URL` apuntando a la URL de Render:
+Hecha el 29/11/2026 con la **versión 1.0.0** (`main`, commit `b4fed27`): el **agente real** con el RAG, en el
+plan **Standard** (1 CPU, 2 GB), desde el front con `API_BASE_URL` apuntando a la URL de Render.
 
 | Hora | Paso | Evidencia |
 |---|---|---|
-| 17:08 | Pregunta y **Aprobar** en el front (`thread_id = cb3d1306`). El turno queda cerrado y guardado | [`pb3_01_turno_aprobado.png`](capturas/pb3_01_turno_aprobado.png) |
-| 17:11 | **Reinicio del servicio** en Render («Service restarted by you») | [`pb3_02_render_events_reinicio.png`](capturas/pb3_02_render_events_reinicio.png) |
-| 17:14 | Front recargado desde cero (`ultimo: null`), **Abrir una conversación** `cb3d1306`: el turno sigue ahí, leído de Postgres | [`pb3_03_historial_tras_reinicio.png`](capturas/pb3_03_historial_tras_reinicio.png) |
+| 18:57 | Pregunta «¿Cuánto cuesta la entrada a la piscina de verano para adultos?» (`thread_id = a80251fc`). El agente responde **4,5 €** citando la fuente (`300083-10-deportes-tarifas.xlsx`) en **52 s**, deja el plan pendiente y se **aprueba** en el front | [`pb3_01_turno_aprobado.png`](capturas/pb3_01_turno_aprobado.png) |
+| 18:59 | **Reinicio del servicio** en Render («Service restarted by you»). En la misma pantalla: plan `1c-2g`, rama `main`, commit `b4fed27` *Live* | [`pb3_02_render_events_reinicio.png`](capturas/pb3_02_render_events_reinicio.png) |
+| 19:01 | Front recargado desde cero y **Abrir una conversación** `a80251fc`: el turno sigue ahí, leído de Postgres | [`pb3_03_historial_tras_reinicio.png`](capturas/pb3_03_historial_tras_reinicio.png) |
 
-Además, en la URL pública `/health` devuelve `{"status":"ok","storage":"postgres"}` ([`pb3_04_health_render.png`](capturas/pb3_04_health_render.png)) y `/docs` abre sin clave ([`pb3_05_docs_render.png`](capturas/pb3_05_docs_render.png)). El servicio y la base, en el mismo proyecto de Render: [`pb3_06_render_proyecto.png`](capturas/pb3_06_render_proyecto.png).
+Antes, desde la terminal y contra la URL pública: `/health` devuelve `{"status":"ok","storage":"postgres"}`, `/docs`
+da 200 sin clave y un `POST /ask` sin `api_key` da **401**. Las capturas de `/health`
+([`pb3_04_health_render.png`](capturas/pb3_04_health_render.png)), `/docs`
+([`pb3_05_docs_render.png`](capturas/pb3_05_docs_render.png)) y del proyecto de Render
+([`pb3_06_render_proyecto.png`](capturas/pb3_06_render_proyecto.png)) son de la primera prueba, del 23/11, con la
+API mínima en el plan gratuito; las rutas y la base son las mismas.
+
+**Para la demo en directo:** preguntas sencillas como esta (52 s). Las compuestas, que pasan por varios
+especialistas, pueden acercarse al timeout de 300 s (apartado 5).
 
 Cómo repetirla:
 1. Hacer un turno en el front y anotar el `thread_id`.
 2. En Render, **Manual Deploy → Restart service** (o un redeploy).
 3. En el front, **Recargar historial**, o, tras recargar la página, **Abrir una conversación** con ese `thread_id`. Sin front vale lo mismo con `GET /threads/{thread_id}/messages?api_key=…` en Swagger.
-
-_Esta prueba se hizo con la API mínima del punto de partida (respuestas «(ejemplo)», sin cargar el RAG) y el servicio en el **plan gratuito**, que es lo que se ve en las capturas. Lo que demuestra es que el historial vive en Postgres y sobrevive a un reinicio. Se repetirá con el **agente real en el plan Standard** tras el despliegue final desde `main`, y se actualizarán horas y capturas._
 
 ## 5. Conclusiones de arquitectura y coste
 
@@ -265,8 +272,12 @@ Lo que cambia son las variables, no el código:
    **Cómo lo resolvimos:** con un *deploy hook* de Render (una URL secreta) que GitHub Actions llama en cada push a
    `main`, solo si pasan los tests (PR #11). Alex, como dueño del repo, guardó la URL como secreto. De paso, el
    deploy quedó condicionado a los tests, algo que el auto-deploy de Render no hace por sí solo.
+   **Un tropiezo más con el despliegue final:** el primer merge a `main` pasó los tests, pero el job `deploy` falló:
+   Render respondía **500** al deploy hook. El servicio seguía apuntando a la rama `feature/dockerfile`, que se
+   había borrado al mergear su PR, y Render no la encontraba (el panel daba el mismo error al cambiar de plan:
+   «failed to fetch commit or branch from Github»). Al apuntar el servicio a `main`, se desplegó bien.
    **Qué haríamos distinto:** tener desde el primer día el repo y el servicio de despliegue en la misma cuenta u
-   organización.
+   organización, y apuntar Render a `main` desde el principio (o no borrar la rama que despliega).
 
 3. **Tras un 504, la conversación se quedaba atascada** (Alex). El timeout corta la espera, pero no el agente: en Python
    no se puede parar un hilo, así que el turno sigue en segundo plano después de responder 504. Si al terminar dejaba un
