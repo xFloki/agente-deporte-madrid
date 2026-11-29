@@ -144,6 +144,13 @@ def test_sin_clave_o_clave_incorrecta_401(client):
     assert client.get("/threads/t8/messages", params={"api_key": "otra"}).status_code == 401
 
 
+def test_clave_con_caracteres_no_ascii(client, monkeypatch):
+    # La clave puede llevar ñ o €: se compara en bytes, así que da 200 o 401, nunca 500.
+    monkeypatch.setattr(config, "API_KEY", "clave-ñ-€")
+    assert client.get("/threads/t14/messages", params={"api_key": "clave-ñ-€"}).status_code == 200
+    assert client.get("/threads/t14/messages", params={"api_key": "clave-n-e"}).status_code == 401
+
+
 def test_servidor_sin_api_key_503(client, monkeypatch):
     monkeypatch.setattr(config, "API_KEY", "")
     assert client.get("/threads/t9/messages").status_code == 503
@@ -190,16 +197,54 @@ def test_normalizar_database_url(entrada, salida):
     assert normalizar_database_url(entrada) == salida
 
 
-def test_timeout_504(client, monkeypatch):
+def _esperar(condicion, segundos: float = 2.0) -> None:
+    """Espera a que el turno que dio 504 termine en segundo plano (así no sigue vivo en el test siguiente)."""
+    limite = time.monotonic() + segundos
+    while not condicion():
+        assert time.monotonic() < limite, "el turno en segundo plano no ha terminado"
+        time.sleep(0.02)
+
+
+def test_timeout_504_descarta_el_plan_tardio(client, monkeypatch):
+    rechazos = []
+
     def _agente_lento(mensaje: str, thread_id: str) -> dict:
-        time.sleep(0.5)
-        return _resultado_falso(thread_id)
+        time.sleep(0.3)
+        return _resultado_falso(thread_id)  # termina tarde y deja un plan pendiente
+
+    def _aprobar(thread_id: str, aprobado: bool) -> dict:
+        rechazos.append((thread_id, aprobado))
+        return _aprobar_plan_falso(thread_id, aprobado)
 
     monkeypatch.setattr(api, "procesar_turno", _agente_lento)
+    monkeypatch.setattr(api, "aprobar_plan", _aprobar)
     monkeypatch.setattr(config, "ASK_TIMEOUT_SECONDS", 0.05)
-    r = client.post("/ask", json={"pregunta": "¿Cuánto cuesta?", "thread_id": "t12"})
+    r = client.post("/ask", json={"pregunta": "¿Cuánto cuesta?", "thread_id": "t12", "auto_aprobar": False})
     assert r.status_code == 504
-    assert client.get("/threads/t12/messages").json() == []  # un turno que no termina no se guarda
+
+    _esperar(lambda: rechazos)
+    assert rechazos == [("t12", False)]  # el plan que llegó tarde se rechaza: la conversación no se atasca
+    assert client.get("/threads/t12/messages").json() == []  # y el turno no se guarda
+
+
+def test_timeout_504_en_approve(client, monkeypatch):
+    terminado = []
+
+    def _aprobar_lento(thread_id: str, aprobado: bool) -> dict:
+        time.sleep(0.3)
+        terminado.append(thread_id)
+        return _aprobar_plan_falso(thread_id, aprobado)
+
+    client.post("/ask", json={"pregunta": "¿Cuánto cuesta?", "thread_id": "t15", "auto_aprobar": False})
+    monkeypatch.setattr(api, "aprobar_plan", _aprobar_lento)
+    monkeypatch.setattr(config, "ASK_TIMEOUT_SECONDS", 0.05)
+    assert client.post("/approve", json={"thread_id": "t15", "aprobado": True}).status_code == 504
+
+    _esperar(lambda: terminado and "t15" not in api._pendientes)
+    # Ya no queda nada pendiente: /approve da 400 en vez de reintentar un plan que ya se aplicó
+    monkeypatch.setattr(config, "ASK_TIMEOUT_SECONDS", 300)
+    assert client.post("/approve", json={"thread_id": "t15", "aprobado": True}).status_code == 400
+    assert client.get("/threads/t15/messages").json() == []
 
 
 def test_cors_solo_origenes_permitidos(client):
