@@ -52,26 +52,32 @@ enseña antes de Aprobar / Rechazar.
 | 504 | El turno supera `ASK_TIMEOUT_SECONDS` |
 | 404 / 400 | En `/approve`: no hay sesión para ese hilo / no hay plan pendiente |
 
-## Estado del punto de partida
+## Seguridad de la API
 
-La API ya arranca con todas las rutas, pero **todavía devuelve respuestas de ejemplo**, y el historial vive
-en PostgreSQL (ver «Historial en PostgreSQL», más abajo). Cada bloque completa su parte:
+- **`api_key` en la query** (`?api_key=…`). En Swagger, cada ruta protegida tiene el campo `api_key` en «Try it out».
+- **Variables** (`.env` en local, panel de Render en la nube): `API_KEY`, `RATE_LIMIT_PER_MINUTE` (30),
+  `ASK_TIMEOUT_SECONDS` (300) y `CORS_ORIGINS` (`http://localhost:8501`, el front local).
+- **Rate limit** en memoria, por clave y en una ventana de 60 s. Solo cuentan las peticiones con la clave correcta.
+  Se reinicia con el proceso y vale para una sola réplica, que es nuestro caso.
+- **Timeout:** si el agente tarda más de `ASK_TIMEOUT_SECONDS`, la API responde 504 y no guarda el turno.
+- **Log:** una línea por petición protegida, por ejemplo `POST /ask thread_id=demo duration_ms=8421 status=200`.
+  Se escribe la ruta sin la query, así que ni la `api_key` ni `GOOGLE_API_KEY` ni `DATABASE_URL` llegan al log.
 
-| Bloque | Qué | Ramas sugeridas |
-|---|---|---|
-| A · API y seguridad | `/ask` y `/approve` llaman a `procesar_turno` / `aprobar_plan`; 401/503, 429, 504, CORS y log por petición | `feature/api-ask`, `feature/seguridad` |
-| B · Datos y contenedor | `src/models.py` + `src/db.py` con PostgreSQL (SQLModel), `Dockerfile`, `.dockerignore` y prueba de memoria del RAG | `feature/postgres-historial`, `feature/dockerfile` |
-| C · Front y despliegue | `front/streamlit_app.py` como cliente HTTP y despliegue en Render | `feature/front-http`, `feature/render` |
-
-Puntos de contacto entre bloques (solo estos): `schemas.py`, las firmas de `src/db.py` y las variables de
-`.env.example`.
+### Probar 401, 429 y 504 en local
 
 ```bash
-uvicorn app:app --reload                # http://127.0.0.1:8000/docs
-python -m pytest tests/test_api_contrato.py -v
-```
+uvicorn app:app --reload        # http://127.0.0.1:8000/docs
 
-El Streamlit del PB2 sigue en `app_streamlit_pb2.py` como referencia para el front HTTP (bloque C).
+# 401: sin clave o con una clave incorrecta
+curl -i "http://127.0.0.1:8000/threads/demo/messages"
+
+# 429: con RATE_LIMIT_PER_MINUTE=3 en .env, la cuarta petición en un minuto
+for i in 1 2 3 4; do curl -s -o /dev/null -w "%{http_code}
+" "http://127.0.0.1:8000/threads/demo/messages?api_key=$API_KEY"; done
+
+# 504: con ASK_TIMEOUT_SECONDS=1 en .env y el agente real (un turno tarda varios segundos)
+curl -i -X POST "http://127.0.0.1:8000/ask?api_key=$API_KEY" -H "Content-Type: application/json"   -d '{"pregunta": "¿Cuánto cuesta la piscina de verano?", "thread_id": "demo"}'
+```
 
 ## Historial en PostgreSQL
 
@@ -143,6 +149,62 @@ Qué enseña:
 ```bash
 python -m pytest tests/test_front.py -v  # con una API falsa: sin red y sin API arrancada
 ```
+
+## Imagen Docker
+
+La API, el agente y el RAG viajan en **una sola imagen** (`Dockerfile`), la misma en local y en Render.
+
+```bash
+docker build -t agente-deporte .
+docker run --rm -p 8000:8000 --env-file .env -e DATABASE_URL=postgresql://postgres:postgres@host.docker.internal:5432/deporte agente-deporte
+```
+
+- **Secretos al arrancar, no en la imagen:** `--env-file .env` en local y el panel de Render en la nube. `.dockerignore` deja fuera `.env`, `.venv/`, `.git/` y el índice local.
+- **`host.docker.internal`:** dentro del contenedor, `localhost` es el propio contenedor; así se llega al Postgres del PC (`pg-deporte`).
+- **El índice del RAG se construye en el `docker build`** (`python -m rag --index`, unos 3 minutos; no necesita claves), en una capa propia que solo se rehace si cambia `rag/`.
+- **Puerto:** escucha en `0.0.0.0:${PORT:-8000}`; Render inyecta `PORT`. Sin log de accesos de uvicorn, porque la `api_key` va en la URL.
+- **Tiempo de build:** el primero tarda unos 10 minutos (torch, dependencias e índice); después, cambiar código solo rehace la última capa (segundos). Si se actualiza la imagen base `python:3.12-slim`, se reconstruye todo.
+- **Memoria:** con un `/ask` real (agente + RAG cargado) el contenedor usa unos 880 MiB. Por eso el servicio va en el plan Standard de Render (2 GB): con 512 MB muere al cargar el modelo de embeddings (ver issue #4).
+
+> **Antes de probar en local**, comprueba que en el puerto 8000 solo está el servicio que esperas
+> (`netstat -ano | findstr :8000` en Windows): un uvicorn olvidado en otra terminal puede contestar en su lugar.
+
+## Despliegue en Render
+
+**URL del servicio:** https://agente-deporte-api.onrender.com (`/docs` y `/health` son públicos).
+
+En Render hay dos piezas, en la misma región (Frankfurt):
+
+- **Web Service** `agente-deporte-api`: la imagen del `Dockerfile`, construida a partir de la rama `main`.
+- **PostgreSQL** `agente-deporte-db`: el historial. El servicio se conecta con la *Internal Database URL*.
+
+Variables en el panel del servicio (**Environment**), nunca en el repo:
+
+| Variable | Valor |
+|---|---|
+| `DATABASE_URL` | *Internal Database URL* de la base de Render |
+| `API_KEY` | la clave de la API (la de demo se envía al profesorado por el canal de entrega) |
+| `GOOGLE_API_KEY`, `LLM_MODEL` | clave y modelo de Gemini |
+| `CORS_ORIGINS` | `http://localhost:8501` (el front corre en local) |
+| `ASK_TIMEOUT_SECONDS` | `300` (margen para un turno real del multiagente) |
+| `RATE_LIMIT_PER_MINUTE` | `30` |
+
+`PORT` no se pone: lo inyecta Render.
+
+**Cómo se despliega:** cada push a `main` (es decir, cada merge de `develop` a `main`) pasa los tests en GitHub Actions y,
+si están en verde, el job `deploy` llama al *deploy hook* de Render (secreto `RENDER_DEPLOY_HOOK` en GitHub), que
+construye y arranca la imagen nueva. También se puede lanzar a mano con **Manual Deploy** en el panel.
+**Rollback:** en Render, **Deploys → un deploy anterior → Rollback**.
+
+**Memoria:** con el agente real, el servicio necesita el plan **Standard (2 GB)**. En el gratuito (512 MB) el
+contenedor muere al cargar el modelo de embeddings del RAG (issue #4).
+
+**Front contra Render:** en el `.env` del front, `API_BASE_URL=https://agente-deporte-api.onrender.com` y la misma
+`API_KEY` que tiene el servicio. Después, `streamlit run front/streamlit_app.py`. Si el servicio estaba dormido, el
+primer `/health` puede tardar cerca de un minuto.
+
+**Prueba de vida:** un turno en el front, **Manual Deploy → Restart service** en Render, y **Recargar historial**: el turno
+sigue ahí porque está en Postgres. Detalle y capturas en `entregables/informe_decisiones.md` (apartado 4).
 
 ---
 

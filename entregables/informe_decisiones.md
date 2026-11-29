@@ -42,9 +42,39 @@ flowchart TD
 
 ## 2. Contrato: qué es público y qué lleva `api_key`
 
-<!-- Rutas públicas (/health, /docs) y protegidas (/ask, /approve, /threads/{id}/messages); 401, 422, 429, 503 y 504. -->
+| Ruta | `api_key` | Para qué |
+|---|---|---|
+| `GET /health` | No | Que Render, el front o cualquiera vea si el servicio está vivo y dónde vive el historial |
+| `GET /docs` | No | Swagger: el contrato se puede leer sin clave, pero no usar |
+| `POST /ask` | Sí | Un turno del agente (gasta tokens de Gemini) |
+| `POST /approve` | Sí | Aprobar o rechazar el plan pendiente |
+| `GET /threads/{thread_id}/messages` | Sí | El historial, que contiene las preguntas de los usuarios |
 
-_Pendiente._
+**Criterio:** es público lo que no cuesta dinero ni enseña datos; lleva clave todo lo que llama al LLM o lee el historial.
+
+**Orden de las comprobaciones** en una ruta protegida (`security.py` y `rate_limit.py`):
+1. **503** si el servidor no tiene `API_KEY`: mejor cerrado que abierto por un olvido en el panel.
+2. **401** si falta la clave o no coincide.
+3. **429** si esa clave pasa de `RATE_LIMIT_PER_MINUTE` (30) peticiones en 60 s. Una clave incorrecta da 401 y no gasta cupo.
+4. **422** si el body no cumple el schema (FastAPI + Pydantic).
+5. **504** si el agente tarda más de `ASK_TIMEOUT_SECONDS` (300 en Render). El turno no se guarda.
+6. En `/approve`: **404** si la API no conoce ese hilo (por ejemplo, tras un reinicio) y **400** si no tiene plan pendiente.
+
+**La clave va en la query** (`?api_key=…`), como pide el enunciado: en Swagger sale como un campo más y el front solo
+añade un parámetro. El problema es que la URL entera acaba en los logs de acceso. Por eso uvicorn arranca con
+`--no-access-log` y nuestro log escribe la ruta sin la query:
+
+    POST /ask thread_id=cb3d1306 duration_ms=8421 status=200
+    GET /threads/cb3d1306/messages thread_id=- duration_ms=1 status=401
+
+Una línea por petición protegida, también en los 401, 429 y 504, que son los casos que interesa ver.
+
+**Límites que aceptamos:** el rate limit vive en memoria, así que se reinicia con el proceso y solo vale con una réplica
+(nuestro caso). En el 504 la API responde a tiempo, pero el hilo del agente sigue hasta terminar: Python no puede matar
+un hilo y ese turno sigue gastando tokens. Si ese turno deja un plan pendiente, la API lo rechaza al terminar (fallo 3).
+
+**Cómo lo comprobamos:** tests sin LLM en `tests/test_api_contrato.py` (401, 503, 429, 504, CORS y que el log no
+contiene la clave) y a mano en local, con los comandos de la sección «Seguridad de la API» del README.
 
 ## 3. Datos: qué hay en Postgres y qué se pierde al reiniciar
 
@@ -103,7 +133,13 @@ _Esta prueba se hizo con la API mínima del punto de partida (respuestas «(ejem
 
 ### Piezas y por qué la API va en un solo contenedor
 
-_Pendiente._
+- **Front Streamlit, en local:** solo cliente HTTP. No se despliega (el enunciado lo deja fuera).
+- **Un Web Service en Render:** la imagen Docker con la API, el agente, las tools y el RAG con su índice.
+- **PostgreSQL gestionado en Render:** el historial, fuera del contenedor.
+
+La API va en **un solo contenedor** porque el agente y el RAG se llaman dentro del mismo proceso: separar el RAG
+obligaría a montar otro servicio (fuera de alcance), con más latencia y otra cosa más que desplegar y pagar. Postgres
+va aparte porque es lo único que tiene que sobrevivir a los redeploys.
 
 ### Un límite que hemos notado de verdad
 
@@ -129,9 +165,16 @@ Standard. En clase no aparecía este límite porque el RAG de la Live Review era
 
 ### Escalado
 
-<!-- Primer paso si hubiera más usuarios (subir plan) y qué no montamos (varias réplicas, colas). -->
-
-_Pendiente._
+- **Primer paso con más usuarios: subir de plan** (más CPU y RAM en la misma instancia). Es un cambio en el panel,
+  sin tocar código.
+- **Qué no montamos: varias réplicas ni colas.** El estado del grafo (`MemorySaver`), los planes pendientes y el
+  rate limit viven en la memoria del proceso. Con dos réplicas, un `/approve` podría caer en una instancia que no
+  tiene el plan pendiente, y cada réplica contaría su propio rate limit. Para escalar en horizontal habría que
+  llevar ese estado a algo compartido (el checkpoint de LangGraph a Postgres, el rate limit a Redis), que queda
+  fuera del alcance.
+- **Otro límite: el cold start.** En el plan gratuito el servicio se dormía tras unos 15 minutos sin uso, y la
+  primera petición tardaba unos 50 s. El front lo tiene en cuenta (60 s de espera en `/health` y un mensaje claro).
+  En el plan Standard el servicio no se duerme.
 
 ### Dos facturas: infraestructura y tokens
 
@@ -142,13 +185,25 @@ _Pendiente._
 | Pieza | Plan | Coste |
 |---|---|---|
 | Web Service (API + agente + RAG) | Standard: 1 CPU, 2 GB | 25 $/mes, prorrateado por segundos |
-| PostgreSQL | Gratuito: 256 MB | 0 $ (caduca a los 30 días; suficiente para la entrega y la presentación) |
+| PostgreSQL | Gratuito: 256 MB de RAM y 1 GB de almacenamiento | 0 $ (caduca a los 30 días, más 14 de gracia; suficiente para la entrega y la presentación) |
 
 Desde el despliegue hasta la presentación son unos 10 días: **del orden de 8–9 $**, repartidos entre los tres.
 Después de la presentación el servicio vuelve al plan gratuito. Para dejar de pagar hay que bajar la máquina o
 borrar el servicio; cambiar el plan del espacio de trabajo no basta.
 
-**Tokens de un `/ask`:** _pendiente_
+**Tokens de un `/ask`:** lo medimos con `scripts/medir_tokens.py`, que cuenta todas las llamadas a Gemini de un
+turno real (supervisor, especialistas, sintetizar y la generación del RAG), con el plan aprobado como hace `/ask`.
+
+| Pregunta | Llamadas a Gemini | Entrada | Salida | Coste |
+|---|---|---|---|---|
+| «¿Cuánto cuesta la entrada a la piscina de verano para adultos?» | 5 | 1.114 tokens | 105 tokens | 0,00044 $ |
+| «¿Qué actividades hay este fin de semana y cuánto cuesta el abono de piscina?» | 7 | 1.407 tokens | 103 tokens | 0,00051 $ |
+
+Con `gemini-3.1-flash-lite` (0,25 $ por millón de tokens de entrada y 1,50 $ por millón de salida), **un `/ask`
+cuesta de media unos 0,0005 $: unas 2.100 preguntas por 1 $**. El gasto en LLM es despreciable al lado de la
+máquina (25 $/mes). Lo que sí pesa es el tiempo: cada pregunta encadena 5–7 llamadas, y una sola generación del
+RAG llegó a tardar 42 s. La segunda pregunta tardó en local **más de 5 minutos** en total, más que el timeout de
+`/ask` (300 s): en Render habría dado 504, justo el caso del fallo 3.
 
 ## 6. Conclusiones de CI/CD
 
@@ -156,7 +211,7 @@ borrar el servicio; cambiar el plan del espacio de trabajo no basta.
 
 <!-- Un test que no llama al LLM y un docker build. -->
 
-1. **Tests que no llaman al LLM:** `python -m pytest -q` (82 tests). El agente y la API se sustituyen por
+1. **Tests que no llaman al LLM:** `python -m pytest -q`. El agente y la API se sustituyen por
    versiones falsas, así que no hace falta clave ni red. Los tests contra Postgres real se saltan si no hay
    Postgres. GitHub Actions ya los ejecuta en cada push y en cada PR (`.github/workflows/tests.yml`), y una
    PR no se mergea sin ellos en verde.
@@ -175,7 +230,11 @@ borrar el servicio; cambiar el plan del espacio de trabajo no basta.
 
 ### Cómo desplegamos y qué es un rollback
 
-- **Cómo desplegamos:** Render construye la imagen con nuestro `Dockerfile` y la arranca con las variables del panel. Para la entrega, el servicio despliega la rama `main`: se llega a ella solo desde `develop` y con PR, así que lo que está en producción siempre ha pasado los tests y una revisión. El objetivo es que cada merge a `main` redespliegue solo (ver el fallo 2); mientras tanto, se lanza con **Manual Deploy**.
+- **Cómo desplegamos:** el servicio despliega la rama `main`, a la que solo se llega desde `develop` con una PR
+  revisada. Cada push a `main` pasa los tests en GitHub Actions y, **solo si están en verde**, el job `deploy`
+  llama al *deploy hook* de Render (una URL secreta, guardada como secreto `RENDER_DEPLOY_HOOK` en GitHub). Render
+  construye la imagen con nuestro `Dockerfile` y la arranca con las variables del panel. Así a producción nunca
+  llega un `main` con los tests en rojo. A mano también se puede lanzar con **Manual Deploy**.
 - **Rollback:** en Render, **Deploys → un deploy anterior → Rollback**. Vuelve a la imagen anterior en un par de minutos, sin tocar Git. Después se corrige en una rama y se vuelve a mergear a `main` (o se hace `git revert` en `main`). El historial no se toca, porque está en Postgres y no en la imagen.
 
 ### Qué separa desarrollo de producción
@@ -202,9 +261,21 @@ Lo que cambia son las variables, no el código:
 2. **El auto-deploy no se pudo conectar desde la cuenta de Render del equipo** (Davide). El servicio de Render
    está en la cuenta de Davide, pero el repo está en la de Alex. Render solo ve los repos de las cuentas donde se instala su
    app de GitHub, y esa app solo la puede instalar el dueño de la cuenta. Por eso el servicio quedó conectado como
-   **repositorio público**: despliega bien, pero no redespliega solo con cada push a `main`.
-   **Qué haríamos:** que el dueño del repo autorice la app de Render, o usar un *deploy hook* de Render (una URL
-   secreta) llamado desde GitHub Actions en cada push a `main`, después de que pasen los tests. Y, desde el primer
-   día, tener el repo y el servicio de despliegue en la misma cuenta u organización.
+   **repositorio público**: desplegaba bien, pero no redesplegaba solo con cada push a `main`.
+   **Cómo lo resolvimos:** con un *deploy hook* de Render (una URL secreta) que GitHub Actions llama en cada push a
+   `main`, solo si pasan los tests (PR #11). Alex, como dueño del repo, guardó la URL como secreto. De paso, el
+   deploy quedó condicionado a los tests, algo que el auto-deploy de Render no hace por sí solo.
+   **Qué haríamos distinto:** tener desde el primer día el repo y el servicio de despliegue en la misma cuenta u
+   organización.
 
-3. _Pendiente._
+3. **Tras un 504, la conversación se quedaba atascada** (Alex). El timeout corta la espera, pero no el agente: en Python
+   no se puede parar un hilo, así que el turno sigue en segundo plano después de responder 504. Si al terminar dejaba un
+   plan pendiente, la API no se enteraba, porque guarda los planes pendientes por su cuenta (`_pendientes`) y el grafo
+   en su `MemorySaver`. Resultado: un `/ask` nuevo daba «Hay un plan pendiente» y `/approve` daba 400 («no hay plan
+   pendiente»), y solo se salía con «Nueva conversación». Lo encontró Davide en la revisión de la PR #13; el código de
+   clase tiene el mismo problema.
+   **Qué hicimos:** cuando el turno que dio 504 termina, la API rechaza el plan que haya dejado y limpia `_pendientes`
+   (PR #14). El turno no se guarda en el historial: para el usuario, falló con el 504.
+   **Qué haríamos:** responder 409 si llega otro `/ask` al mismo hilo mientras el turno anterior sigue en marcha (hoy
+   se cruzarían), y con más tiempo pasar `/ask` a asíncrono: responder 202 al momento y que el front consulte el estado
+   hasta que el turno termine. Así no habría timeout HTTP que deje trabajo a medias, aunque cambia el contrato.
