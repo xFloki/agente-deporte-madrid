@@ -144,6 +144,13 @@ def test_sin_clave_o_clave_incorrecta_401(client):
     assert client.get("/threads/t8/messages", params={"api_key": "otra"}).status_code == 401
 
 
+def test_clave_con_caracteres_no_ascii(client, monkeypatch):
+    # La clave puede llevar ñ o €: se compara en bytes, así que da 200 o 401, nunca 500.
+    monkeypatch.setattr(config, "API_KEY", "clave-ñ-€")
+    assert client.get("/threads/t14/messages", params={"api_key": "clave-ñ-€"}).status_code == 200
+    assert client.get("/threads/t14/messages", params={"api_key": "clave-n-e"}).status_code == 401
+
+
 def test_servidor_sin_api_key_503(client, monkeypatch):
     monkeypatch.setattr(config, "API_KEY", "")
     assert client.get("/threads/t9/messages").status_code == 503
